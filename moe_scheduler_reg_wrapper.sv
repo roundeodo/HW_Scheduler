@@ -1,32 +1,5 @@
 // Copyright KU Leuven / MiCAS Lab
 // SPDX-License-Identifier: SHL-0.51
-//
-// Thin regbus wrapper for the MoE scheduler datapath.
-//
-// The SoC side is expected to use:
-//   soc_narrow_xbar.out_moe_scheduler -> atomic filter -> axi_to_reg -> this module
-//
-// Register map, 64-bit word addressed:
-//   0x00 CTRL      W: bit0 init, bit1 start
-//   0x08 STATUS    R: bit0 busy, bit1 done_sticky, bit2 remove_valid,
-//                     bit3 plan_valid, bit4 plan_queue_full,
-//                     bits[9:8] remove_count, bits[17:16] plan_count,
-//                     bits[25:24] plan_slot_valid
-//   0x10 CONFIG    R/W: bits[7:0] cache_eid_c2, bits[15:8] cache_eid_c3,
-//                       bits[16 +: NR_W] active_count, bits[32 +: T_W] total_conc
-//   0x68 ROUND_COMMIT W: bit0 plan_pop, bit1 remove_ready, bit2 start_next,
-//                        bits[5:4] push_count for staged HEAD_PUSH_PAIR
-//   0x80 PLAN_FIFO_STATUS R: bit0 empty, bit1 full, bits[5:2] queue_count,
-//                            bits[9:8] head_plan_count,
-//                            bits[13:12] head_remove_count,
-//                            bits[17:16] head_slot_valid
-//   0x90 PLAN_FIFO_DATA0  R: FIFO head plan slot 0
-//   0x98 PLAN_FIFO_DATA1  R: FIFO head plan slot 1
-//   0xa8 HEAD_PAIR0       W: compact head32 pair for top4 slot 0/1
-//   0xb0 HEAD_PAIR1       W: compact head32 pair for top4 slot 2/3
-//   0xb8 HEAD_PUSH_PAIR   W: compact head32 pair for staged push0/push1
-//                            consumed by ROUND_COMMIT.
-//                            head32 layout: best_conc, ntok, eid, valid.
 
 typedef struct packed {
   logic [47:0] addr;
@@ -44,294 +17,643 @@ typedef struct packed {
 
 module moe_scheduler_reg_wrapper
   import sched_pkg::*;
+  import sched_distilled_pkg::*;
 #(
   parameter type reg_req_t = moe_scheduler_default_reg_req_t,
   parameter type reg_rsp_t = moe_scheduler_default_reg_rsp_t
 ) (
   input  logic     clk_i,
   input  logic     rst_ni,
-
   input  reg_req_t reg_req_i,
   output reg_rsp_t reg_rsp_o
 );
 
-  localparam logic [4:0] REG_CTRL             = 5'h00;
-  localparam logic [4:0] REG_STATUS           = 5'h01;
-  localparam logic [4:0] REG_CONFIG           = 5'h02;
-  localparam logic [4:0] REG_ROUND_COMMIT     = 5'h0d;
-  localparam logic [4:0] REG_PLAN_FIFO_STATUS = 5'h10;
-  localparam logic [4:0] REG_PLAN_FIFO_DATA0  = 5'h12;
-  localparam logic [4:0] REG_PLAN_FIFO_DATA1  = 5'h13;
-  localparam logic [4:0] REG_HEAD_PAIR0       = 5'h15;
-  localparam logic [4:0] REG_HEAD_PAIR1       = 5'h16;
-  localparam logic [4:0] REG_HEAD_PUSH_PAIR   = 5'h17;
+  typedef struct packed {
+    logic [DIST_TOKEN_SUM_W-1:0] token_sum;
+    logic [DIST_HIST_W-1:0]      odd_count;
+    logic [DIST_BLOCK_SUM_W-1:0] block_sum;
+    logic [3:0][DIST_HIST_W-1:0] small_hist;
+  } initial_aggregate_t;
 
-  localparam int unsigned TASK_BITS = $bits(task_desc_t);
-  localparam int unsigned PLAN_ALLOW_S4PF_LSB = TASK_BITS;
-  localparam int unsigned HEAD32_BEST_LSB  = 0;
-  localparam int unsigned HEAD32_NTOK_LSB  = HEAD32_BEST_LSB + T_W;
-  localparam int unsigned HEAD32_EID_LSB   = HEAD32_NTOK_LSB + NTOK_W;
-  localparam int unsigned HEAD32_VALID_LSB = HEAD32_EID_LSB + EID_RAW_W;
+  localparam logic [3:0] REG_CONFIG        = 4'h0;
+  localparam logic [3:0] REG_WINDOW0       = 4'h1;
+  localparam logic [3:0] REG_WINDOW1       = 4'h2;
+  localparam logic [3:0] REG_WINDOW2       = 4'h3;
+  localparam logic [3:0] REG_REFILL_QUAD   = 4'h4;
+  localparam logic [3:0] REG_EVENT_WAIT    = 4'h5;
+  localparam logic [3:0] REG_TASK_STREAM   = 4'h6;
+  localparam logic [3:0] REG_AGGREGATE     = 4'h7;
+  localparam logic [3:0] REG_WINDOW3_START = 4'h8;
 
-  logic [4:0]  word_addr;
-  logic        write_req;
+  localparam int unsigned DESC_NTOK_LSB = 0;
+  localparam int unsigned DESC_EID_LSB = DESC_NTOK_LSB + NTOK_W;
+  localparam int unsigned DESC_VALID_LSB = DESC_EID_LSB + EID_RAW_W;
+
+  logic [3:0] word_addr;
+  logic write_req;
+  logic read_req;
   logic [63:0] wr_data;
-  logic [63:0] rd_data;
-  logic        addr_hit;
+  logic window_start_write;
+  logic refill_write;
+  logic event_read;
+  logic task_read;
+  logic task_pop;
 
-  logic init_pulse;
-  logic start_pulse;
-  logic remove_ready_pulse;
-  logic plan_pop_pulse;
-  logic ctrl_init_pulse;
-  logic ctrl_start_pulse;
-  logic round_commit_req;
-  logic commit_plan_pop;
-  logic commit_remove_ready;
-  logic commit_start_next;
-  logic [1:0] commit_push_count;
+  assign word_addr = reg_req_i.addr[6:3];
+  assign write_req = reg_req_i.valid && reg_req_i.write;
+  assign read_req = reg_req_i.valid && !reg_req_i.write;
+  assign wr_data = reg_req_i.wdata;
+  assign refill_write = write_req && (word_addr == REG_REFILL_QUAD);
+  assign event_read = read_req && (word_addr == REG_EVENT_WAIT);
+  assign task_read = read_req && (word_addr == REG_TASK_STREAM);
 
-  logic [7:0]      cache_eid_c2_q;
-  logic [7:0]      cache_eid_c3_q;
-  head_ctx_t [3:0] head_q;
-  head_ctx_t [3:0] compact_head;
-  head_ctx_t [3:0] commit_head_next;
-  head_ctx_t [1:0] staged_head_q;
+  head_ctx_t [3:0] mmio_entries;
+  logic [2:0] mmio_count;
+
+  function automatic head_ctx_t unpack_descriptor(input logic [15:0] word);
+    head_ctx_t descriptor;
+    begin
+      descriptor = '0;
+      descriptor.ntok = word[DESC_NTOK_LSB +: NTOK_W];
+      descriptor.eid = word[DESC_EID_LSB +: EID_RAW_W];
+      descriptor.valid = word[DESC_VALID_LSB];
+      unpack_descriptor = descriptor;
+    end
+  endfunction
+
+  function automatic logic [2:0] prefix_count(input logic [3:0] valid);
+    unique case (valid)
+      4'b0000: prefix_count = 3'd0;
+      4'b0001: prefix_count = 3'd1;
+      4'b0011: prefix_count = 3'd2;
+      4'b0111: prefix_count = 3'd3;
+      4'b1111: prefix_count = 3'd4;
+      default: prefix_count = 3'd0;
+    endcase
+  endfunction
+
+  assign mmio_entries[0] = unpack_descriptor(wr_data[15:0]);
+  assign mmio_entries[1] = unpack_descriptor(wr_data[31:16]);
+  assign mmio_entries[2] = unpack_descriptor(wr_data[47:32]);
+  assign mmio_entries[3] = unpack_descriptor(wr_data[63:48]);
+  assign mmio_count = prefix_count({mmio_entries[3].valid,
+                                    mmio_entries[2].valid,
+                                    mmio_entries[1].valid,
+                                    mmio_entries[0].valid});
+
+  pf_eid_t initial_cache_c2_q;
+  pf_eid_t initial_cache_c3_q;
   logic [NR_W-1:0] active_count_q;
-  logic [T_W-1:0]  total_conc_q;
-  logic [T_W+1:0]  removed_conc;
-  logic [3:0]      keep_mask;
-  logic [1:0]      keep_target_idx [3:0];
+  initial_aggregate_t initial_aggregate_q;
+  distilled_counters_t initial_counters;
+  head_ctx_t [HOT_CAPACITY-1:0] hot_q;
+  head_ctx_t [COLD_CAPACITY-1:0] cold_q;
+  logic [3:0] hot_count_q;
+  logic [2:0] cold_count_q;
+  logic auto_run_q;
 
-  logic                         remove_valid;
-  logic [1:0]                   remove_count;
-  logic [3:0]                   remove_slot_mask;
-  logic                         plan_valid;
-  logic [1:0]                   plan_slot_valid;
-  task_desc_t [1:0]             plan_task_desc;
-  logic [1:0]                   plan_allow_s4pf;
-  logic [1:0]                   plan_count;
-  logic [1:0]                   plan_remove_count;
-  logic [1:0]                   plan_fifo_count;
-  logic                         plan_queue_full;
-  logic                         busy;
-  logic                         done;
-  logic                         done_seen_q;
+  logic core_init;
+  logic core_start;
+  logic core_busy;
+  logic remove_valid;
+  logic remove_ready;
+  logic [1:0] remove_count;
+  logic [EID_RAW_W-1:0] remove_eid_a;
+  logic [EID_RAW_W-1:0] remove_eid_b;
+  logic task_valid;
+  logic [63:0] task_data;
+  logic task_full;
+  logic [3:0] task_count;
 
-  function automatic head_ctx_t unpack_head32(input logic [31:0] word);
-    head_ctx_t ctx;
-    begin
-      ctx = '0;
-      ctx.best_conc = word[HEAD32_BEST_LSB +: T_W];
-      ctx.ntok      = word[HEAD32_NTOK_LSB +: NTOK_W];
-      ctx.eid       = word[HEAD32_EID_LSB +: EID_RAW_W];
-      ctx.valid     = word[HEAD32_VALID_LSB];
-      unpack_head32 = ctx;
-    end
-  endfunction
+  head_ctx_t [HOT_CAPACITY-1:0] compact_hot;
+  head_ctx_t [COLD_CAPACITY-1:0] compact_cold;
+  logic [3:0] compact_hot_count;
+  logic [2:0] compact_cold_count;
+  logic [NR_W-1:0] active_after_remove;
+  logic [4:0] loaded_after_remove;
+  logic [NR_W-1:0] hidden_after_remove;
+  logic [3:0] desired_hot_after_remove;
+  logic rebalance_pending_q;
+  logic [2:0] rebalance_take;
+  logic [3:0] rebalance_deficit;
+  head_ctx_t [HOT_CAPACITY-1:0] rebalance_hot;
+  head_ctx_t [COLD_CAPACITY-1:0] rebalance_cold;
+  logic [3:0] rebalance_hot_count;
+  logic [2:0] rebalance_cold_count;
 
-  /*
-   * 64-bit plan word layout:
-   *   bits [31:0]  compact task_desc_t
-   *   bit  [32]    allow_s4pf
-   *   bits [63:33] reserved for the future patch-record protocol.
-   */
-  function automatic logic [63:0] pack_task(input task_desc_t task_desc, input logic allow_s4pf);
-    logic [63:0] word;
-    begin
-      word = '0;
-      word[TASK_BITS-1:0]       = task_desc;
-      word[PLAN_ALLOW_S4PF_LSB] = allow_s4pf;
-      pack_task = word;
-    end
-  endfunction
+  logic [4:0] loaded_count;
+  logic [NR_W-1:0] hidden_count;
+  logic [3:0] top_reserve_count;
+  logic [2:0] bottom_reserve_count;
+  logic refill_request;
+  logic refill_active_q;
+  logic [2:0] refill_top_count;
+  logic [2:0] refill_bottom_count;
+  logic [2:0] refill_top_remaining_q;
+  logic [2:0] refill_bottom_remaining_q;
+  logic [2:0] event_refill_top_count;
+  logic [2:0] event_refill_bottom_count;
+  logic [3:0] refill_remaining_count;
+  logic [2:0] refill_top_take;
+  logic [2:0] refill_bottom_take;
+  logic [3:0] refill_hot_after_append;
+  logic [2:0] refill_cold_after_append;
+  logic [3:0] refill_promote_deficit;
+  logic [2:0] refill_promote_take;
+  logic [3:0] desired_hot_count;
+  logic [2:0] desired_cold_count;
+  logic [3:0] top_deficit;
+  logic [2:0] bottom_deficit;
+  logic [NR_W-1:0] hidden_after_top;
+  logic [2:0] bottom_refill_budget;
+  head_ctx_t [HOT_CAPACITY-1:0] refill_hot;
+  head_ctx_t [COLD_CAPACITY-1:0] refill_cold;
+  logic [3:0] refill_hot_count_next;
+  logic [2:0] refill_cold_count_next;
+  logic window_ready;
+  logic event_pending;
+  logic run_start;
+  logic [3:0] initial_hot_count;
+  logic [2:0] initial_cold_count;
 
-  assign word_addr          = reg_req_i.addr[7:3];
-  assign write_req          = reg_req_i.valid && reg_req_i.write;
-  assign wr_data            = reg_req_i.wdata[63:0];
-  assign ctrl_init_pulse    = write_req && (word_addr == REG_CTRL) && wr_data[0];
-  assign ctrl_start_pulse   = write_req && (word_addr == REG_CTRL) && wr_data[1];
-  assign round_commit_req   = write_req && (word_addr == REG_ROUND_COMMIT);
-  assign commit_plan_pop    = round_commit_req && wr_data[0];
-  assign commit_remove_ready = round_commit_req && wr_data[1];
-  assign commit_start_next  = round_commit_req && wr_data[2];
-  assign commit_push_count  = round_commit_req ? wr_data[5:4] : 2'd0;
+  logic [HOT_CAPACITY-1:0] hot_keep;
+  logic [COLD_CAPACITY-1:0] cold_keep;
+  logic [3:0] hot_prefix [0:4][HOT_CAPACITY-1:0];
+  logic [2:0] cold_prefix [0:3][COLD_CAPACITY-1:0];
 
-  assign init_pulse         = ctrl_init_pulse;
-  assign start_pulse        = ctrl_start_pulse || commit_start_next;
-  assign remove_ready_pulse = commit_remove_ready;
-  assign plan_pop_pulse     = commit_plan_pop;
-  assign plan_fifo_count    = plan_queue_full ? 2'd2 : (plan_valid ? 2'd1 : 2'd0);
-
-  // Prefix/rank compact for the 4-entry top window.
-  //
-  // keep_mask[i]=1 means HEADi survives into the next round.  target_idx is
-  // the exclusive prefix sum of keep_mask.  Consumed entries have keep_mask=0,
-  // so they do not get a new position.  ROUND_COMMIT applies compact first and
-  // then appends 0/1/2 staged heads at the tail.
   always_comb begin
-    compact_head = '{default: '0};
-    commit_head_next = head_q;
-    removed_conc = '0;
+    window_start_write = 1'b0;
+    if (write_req) begin
+      if (active_count_q <= NR_W'(4))
+        window_start_write = word_addr == REG_WINDOW0;
+      else if (active_count_q <= NR_W'(8))
+        window_start_write = word_addr == REG_WINDOW1;
+      else if (active_count_q <= NR_W'(12))
+        window_start_write = word_addr == REG_WINDOW2;
+      else
+        window_start_write = word_addr == REG_WINDOW3_START;
+    end
+  end
 
-    for (int i = 0; i < 4; i++) begin
-      keep_mask[i] = head_q[i].valid && !remove_slot_mask[i];
-      if (head_q[i].valid && remove_slot_mask[i]) begin
-        removed_conc = removed_conc + {2'b0, head_q[i].best_conc};
-      end
+  for (genvar slot = 0; slot < HOT_CAPACITY; slot++) begin : gen_hot_prefix
+    assign hot_keep[slot] = hot_q[slot].valid &&
+        (hot_q[slot].eid != remove_eid_a) &&
+        ((remove_count != 2'd2) || (hot_q[slot].eid != remove_eid_b));
+    assign hot_prefix[0][slot] = 4'(hot_keep[slot]);
+    if (slot >= 1)
+      assign hot_prefix[1][slot] = hot_prefix[0][slot] + hot_prefix[0][slot-1];
+    else
+      assign hot_prefix[1][slot] = hot_prefix[0][slot];
+    if (slot >= 2)
+      assign hot_prefix[2][slot] = hot_prefix[1][slot] + hot_prefix[1][slot-2];
+    else
+      assign hot_prefix[2][slot] = hot_prefix[1][slot];
+    if (slot >= 4)
+      assign hot_prefix[3][slot] = hot_prefix[2][slot] + hot_prefix[2][slot-4];
+    else
+      assign hot_prefix[3][slot] = hot_prefix[2][slot];
+    if (slot >= 8)
+      assign hot_prefix[4][slot] = hot_prefix[3][slot] + hot_prefix[3][slot-8];
+    else
+      assign hot_prefix[4][slot] = hot_prefix[3][slot];
+  end
+
+  for (genvar slot = 0; slot < COLD_CAPACITY; slot++) begin : gen_cold_prefix
+    assign cold_keep[slot] = cold_q[slot].valid &&
+        (cold_q[slot].eid != remove_eid_a) &&
+        ((remove_count != 2'd2) || (cold_q[slot].eid != remove_eid_b));
+    assign cold_prefix[0][slot] = 3'(cold_keep[slot]);
+    if (slot >= 1)
+      assign cold_prefix[1][slot] = cold_prefix[0][slot] + cold_prefix[0][slot-1];
+    else
+      assign cold_prefix[1][slot] = cold_prefix[0][slot];
+    if (slot >= 2)
+      assign cold_prefix[2][slot] = cold_prefix[1][slot] + cold_prefix[1][slot-2];
+    else
+      assign cold_prefix[2][slot] = cold_prefix[1][slot];
+    if (slot >= 4)
+      assign cold_prefix[3][slot] = cold_prefix[2][slot] + cold_prefix[2][slot-4];
+    else
+      assign cold_prefix[3][slot] = cold_prefix[2][slot];
+  end
+
+  always_comb begin
+    compact_hot = '{default: '0};
+    compact_cold = '{default: '0};
+    compact_hot_count = hot_prefix[4][HOT_CAPACITY-1];
+    compact_cold_count = cold_prefix[3][COLD_CAPACITY-1];
+    for (int slot = 0; slot < HOT_CAPACITY; slot++) begin
+      for (int destination = 0; destination < HOT_CAPACITY; destination++)
+        if (hot_keep[slot] &&
+            (hot_prefix[4][slot] == 4'(destination + 1)))
+          compact_hot[destination] = hot_q[slot];
+    end
+    for (int slot = 0; slot < COLD_CAPACITY; slot++) begin
+      for (int destination = 0; destination < COLD_CAPACITY; destination++)
+        if (cold_keep[slot] &&
+            (cold_prefix[3][slot] == 3'(destination + 1)))
+          compact_cold[destination] = cold_q[slot];
     end
 
-    keep_target_idx[0] = 2'd0;
-    keep_target_idx[1] = {1'b0, keep_mask[0]};
-    keep_target_idx[2] = {1'b0, keep_mask[0]} + {1'b0, keep_mask[1]};
-    keep_target_idx[3] = {1'b0, keep_mask[0]} + {1'b0, keep_mask[1]} +
-                         {1'b0, keep_mask[2]};
-    for (int i = 0; i < 4; i++) begin
-      if (keep_mask[i]) begin
-        compact_head[keep_target_idx[i]] = head_q[i];
-      end
-    end
+    active_after_remove = active_count_q - NR_W'(remove_count);
+    loaded_after_remove = compact_hot_count + compact_cold_count;
+    hidden_after_remove = (active_after_remove > NR_W'(loaded_after_remove)) ?
+                          (active_after_remove - NR_W'(loaded_after_remove)) : '0;
+    desired_hot_after_remove = (active_after_remove >= NR_W'(HOT_CAPACITY)) ?
+                               4'(HOT_CAPACITY) : 4'(active_after_remove);
+  end
 
-    commit_head_next = remove_ready_pulse ? compact_head : head_q;
-    for (int p = 0; p < 2; p++) begin
-      if ((p < int'(commit_push_count)) && staged_head_q[p].valid) begin
-        if (!commit_head_next[2].valid) begin
-          commit_head_next[2] = staged_head_q[p];
-        end else if (!commit_head_next[3].valid) begin
-          commit_head_next[3] = staged_head_q[p];
+  always_comb begin
+    rebalance_hot = hot_q;
+    rebalance_cold = cold_q;
+    rebalance_hot_count = hot_count_q;
+    rebalance_cold_count = cold_count_q;
+    rebalance_deficit = (desired_hot_count > hot_count_q) ?
+                        (desired_hot_count - hot_count_q) : '0;
+    rebalance_take = (rebalance_deficit > {1'b0, cold_count_q}) ?
+                     cold_count_q : 3'(rebalance_deficit);
+
+    if (rebalance_take >= 3'd1) begin
+      rebalance_hot[hot_count_q] = cold_q[cold_count_q-1'b1];
+      rebalance_cold[cold_count_q-1'b1] = '0;
+      rebalance_hot_count = hot_count_q + 1'b1;
+      rebalance_cold_count = cold_count_q - 1'b1;
+    end
+    if (rebalance_take >= 3'd2) begin
+      rebalance_hot[hot_count_q+1'b1] = cold_q[cold_count_q-2'd2];
+      rebalance_cold[cold_count_q-2'd2] = '0;
+      rebalance_hot_count = hot_count_q + 2'd2;
+      rebalance_cold_count = cold_count_q - 2'd2;
+    end
+  end
+
+  always_comb begin
+    loaded_count = hot_count_q + cold_count_q;
+    hidden_count = (active_count_q > NR_W'(loaded_count)) ?
+                   (active_count_q - NR_W'(loaded_count)) : '0;
+    top_reserve_count = (hot_count_q > 4'(TOP_VISIBLE)) ?
+                        (hot_count_q - 4'(TOP_VISIBLE)) : '0;
+    bottom_reserve_count = (cold_count_q > 3'(BOTTOM_VISIBLE)) ?
+                           (cold_count_q - 3'(BOTTOM_VISIBLE)) : '0;
+    desired_hot_count = (active_count_q >= NR_W'(HOT_CAPACITY)) ?
+                        4'(HOT_CAPACITY) : 4'(active_count_q);
+    desired_cold_count = (active_count_q > NR_W'(desired_hot_count)) ?
+        (((active_count_q - NR_W'(desired_hot_count)) >= NR_W'(COLD_CAPACITY)) ?
+         3'(COLD_CAPACITY) : 3'(active_count_q - NR_W'(desired_hot_count))) : '0;
+    top_deficit = (desired_hot_count > hot_count_q) ?
+                  (desired_hot_count - hot_count_q) : '0;
+    bottom_deficit = (desired_cold_count > cold_count_q) ?
+                     (desired_cold_count - cold_count_q) : '0;
+    refill_request = auto_run_q && (hidden_count != NR_W'(0)) &&
+                     ((top_reserve_count <= 4'd1) ||
+                      (bottom_reserve_count <= 3'd1));
+    refill_top_count = '0;
+    refill_bottom_count = '0;
+    hidden_after_top = hidden_count;
+    bottom_refill_budget = 3'd4;
+    if (refill_request) begin
+      refill_top_count = (top_deficit > 4'd4) ? 3'd4 :
+          ((NR_W'(top_deficit) > hidden_count) ?
+           3'(hidden_count) : 3'(top_deficit));
+      hidden_after_top = hidden_count - NR_W'(refill_top_count);
+      if (refill_top_count > 3'd2)
+        bottom_refill_budget = 3'd6 - refill_top_count;
+      refill_bottom_count = (bottom_deficit > bottom_refill_budget) ?
+                            bottom_refill_budget : bottom_deficit;
+      if (NR_W'(refill_bottom_count) > hidden_after_top)
+        refill_bottom_count = 3'(hidden_after_top);
+    end
+    window_ready = (hot_count_q >=
+        ((active_count_q >= NR_W'(TOP_VISIBLE)) ?
+         4'(TOP_VISIBLE) : 4'(active_count_q))) &&
+        ((active_count_q <= NR_W'(hot_count_q)) || (cold_count_q != 3'd0));
+
+    initial_hot_count = (active_count_q >= NR_W'(HOT_CAPACITY)) ?
+                        4'(HOT_CAPACITY) : 4'(active_count_q);
+    initial_cold_count = (active_count_q > NR_W'(initial_hot_count)) ?
+        (((active_count_q - NR_W'(initial_hot_count)) >= NR_W'(COLD_CAPACITY)) ?
+         3'(COLD_CAPACITY) :
+         3'(active_count_q - NR_W'(initial_hot_count))) : '0;
+  end
+
+  assign event_refill_top_count = refill_active_q ?
+      refill_top_remaining_q : refill_top_count;
+  assign event_refill_bottom_count = refill_active_q ?
+      refill_bottom_remaining_q : refill_bottom_count;
+  assign refill_remaining_count = {1'b0, refill_top_remaining_q} +
+                                  {1'b0, refill_bottom_remaining_q};
+
+  always_comb begin
+    refill_hot = hot_q;
+    refill_cold = cold_q;
+    refill_hot_count_next = hot_count_q;
+    refill_cold_count_next = cold_count_q;
+    refill_top_take = '0;
+    refill_bottom_take = '0;
+    refill_hot_after_append = hot_count_q;
+    refill_cold_after_append = cold_count_q;
+    refill_promote_deficit = '0;
+    refill_promote_take = '0;
+    if (refill_write && refill_active_q) begin
+      refill_top_take = (mmio_count > refill_top_remaining_q) ?
+                        refill_top_remaining_q : mmio_count;
+      refill_bottom_take = mmio_count - refill_top_take;
+      refill_hot_after_append = hot_count_q + 4'(refill_top_take);
+      refill_cold_after_append = cold_count_q + refill_bottom_take;
+      for (int slot = 0; slot < 4; slot++) begin
+        if (slot < refill_top_take) begin
+          refill_hot[hot_count_q + 4'(slot)] = mmio_entries[slot];
+        end else if (slot < mmio_count) begin
+          refill_cold[cold_count_q + 3'(slot) - refill_top_take] =
+              mmio_entries[slot];
         end
+      end
+      refill_hot_count_next = refill_hot_after_append;
+      refill_cold_count_next = refill_cold_after_append;
+
+      if ((4'(mmio_count) == refill_remaining_count) &&
+          (hidden_count == NR_W'(mmio_count))) begin
+        refill_promote_deficit =
+            (desired_hot_count > refill_hot_after_append) ?
+            (desired_hot_count - refill_hot_after_append) : '0;
+        refill_promote_take =
+            (refill_promote_deficit > {1'b0, refill_cold_after_append}) ?
+            refill_cold_after_append : 3'(refill_promote_deficit);
+        // Refill blocks the next round at the reserve threshold, which bounds
+        // the final cold-to-hot deficit to four entries.
+        for (int move = 0; move < 4; move++) begin
+          if (move < refill_promote_take) begin
+            refill_hot[refill_hot_after_append + 4'(move)] =
+                refill_cold[refill_cold_after_append - 3'(move + 1)];
+            refill_cold[refill_cold_after_append - 3'(move + 1)] = '0;
+          end
+        end
+        refill_hot_count_next =
+            refill_hot_after_append + 4'(refill_promote_take);
+        refill_cold_count_next =
+            refill_cold_after_append - refill_promote_take;
       end
     end
   end
+
+  assign remove_ready = auto_run_q && remove_valid && !refill_write &&
+                        !rebalance_pending_q;
+  assign run_start = auto_run_q && !core_busy && !remove_valid &&
+                     (active_count_q != NR_W'(0)) && !refill_request &&
+                     !refill_active_q && !rebalance_pending_q &&
+                     window_ready && !task_full && !window_start_write;
+  assign core_init = window_start_write;
+  assign core_start = run_start;
+
+  always_comb begin
+    initial_counters = '0;
+    initial_counters.count = active_count_q;
+    initial_counters.token_sum = initial_aggregate_q.token_sum;
+    initial_counters.odd_count = initial_aggregate_q.odd_count;
+    initial_counters.block_sum = initial_aggregate_q.block_sum;
+    initial_counters.small_hist = initial_aggregate_q.small_hist;
+  end
+
+  assign event_pending = refill_active_q || refill_request ||
+                         task_valid ||
+                         ((active_count_q == NR_W'(0)) && !core_busy);
+
+  always_comb begin
+    reg_rsp_o.rdata = '0;
+    reg_rsp_o.error = 1'b0;
+    reg_rsp_o.ready = 1'b1;
+    if (word_addr == REG_EVENT_WAIT) begin
+      reg_rsp_o.rdata[0] = (active_count_q == NR_W'(0)) && !core_busy;
+      reg_rsp_o.rdata[1] = refill_active_q || refill_request;
+      reg_rsp_o.rdata[4:2] = event_refill_top_count;
+      reg_rsp_o.rdata[7:5] = event_refill_bottom_count;
+      reg_rsp_o.rdata[11:8] = task_count;
+    end else if (word_addr == REG_TASK_STREAM) begin
+      reg_rsp_o.rdata = task_data;
+    end
+    if (event_read)
+      reg_rsp_o.ready = event_pending;
+    else if (task_read)
+      reg_rsp_o.ready = task_valid;
+  end
+  assign task_pop = task_read && reg_rsp_o.ready;
 
   always_ff @(posedge clk_i or negedge rst_ni) begin
     if (!rst_ni) begin
-      cache_eid_c2_q <= 8'hff;
-      cache_eid_c3_q <= 8'hff;
-      head_q         <= '{default: '0};
+      initial_cache_c2_q <= PF_EID_NONE;
+      initial_cache_c3_q <= PF_EID_NONE;
       active_count_q <= '0;
-      total_conc_q   <= '0;
-      done_seen_q    <= 1'b0;
-      staged_head_q  <= '{default: '0};
+      initial_aggregate_q <= '0;
+      hot_q <= '{default: '0};
+      cold_q <= '{default: '0};
+      hot_count_q <= '0;
+      cold_count_q <= '0;
+      auto_run_q <= 1'b0;
+      refill_active_q <= 1'b0;
+      refill_top_remaining_q <= '0;
+      refill_bottom_remaining_q <= '0;
+      rebalance_pending_q <= 1'b0;
     end else begin
+      if (rebalance_pending_q) begin
+        hot_q <= rebalance_hot;
+        cold_q <= rebalance_cold;
+        hot_count_q <= rebalance_hot_count;
+        cold_count_q <= rebalance_cold_count;
+        rebalance_pending_q <= 1'b0;
+      end
+
       if (write_req) begin
         unique case (word_addr)
           REG_CONFIG: begin
-            cache_eid_c2_q <= wr_data[7:0];
-            cache_eid_c3_q <= wr_data[15:8];
+            initial_cache_c2_q <= wr_data[7] ? PF_EID_NONE :
+                encode_eid(wr_data[EID_RAW_W-1:0]);
+            initial_cache_c3_q <= wr_data[15] ? PF_EID_NONE :
+                encode_eid(wr_data[8 +: EID_RAW_W]);
             active_count_q <= wr_data[16 +: NR_W];
-            total_conc_q   <= wr_data[32 +: T_W];
           end
-          REG_HEAD_PAIR0: begin
-            head_q[0] <= unpack_head32(wr_data[31:0]);
-            head_q[1] <= unpack_head32(wr_data[63:32]);
+          REG_WINDOW0: begin
+            hot_q <= '{default: '0};
+            cold_q <= '{default: '0};
+            for (int slot = 0; slot < 4; slot++)
+              hot_q[slot] <= mmio_entries[slot];
+            hot_count_q <= '0;
+            cold_count_q <= '0;
+            auto_run_q <= 1'b0;
+            refill_active_q <= 1'b0;
+            refill_top_remaining_q <= '0;
+            refill_bottom_remaining_q <= '0;
+            rebalance_pending_q <= 1'b0;
           end
-          REG_HEAD_PAIR1: begin
-            head_q[2] <= unpack_head32(wr_data[31:0]);
-            head_q[3] <= unpack_head32(wr_data[63:32]);
+          REG_WINDOW1: begin
+            for (int slot = 0; slot < 4; slot++)
+              hot_q[slot+4] <= mmio_entries[slot];
           end
-          REG_HEAD_PUSH_PAIR: begin
-            staged_head_q[0] <= unpack_head32(wr_data[31:0]);
-            staged_head_q[1] <= unpack_head32(wr_data[63:32]);
+          REG_WINDOW2: begin
+            hot_q[8] <= mmio_entries[0];
+            cold_q[0] <= mmio_entries[1];
+            cold_q[1] <= mmio_entries[2];
+            cold_q[2] <= mmio_entries[3];
           end
-          default: ;
+          REG_WINDOW3_START: begin
+            cold_q[3] <= mmio_entries[0];
+            cold_q[4] <= mmio_entries[1];
+          end
+          REG_REFILL_QUAD: begin
+            if (refill_active_q) begin
+              hot_q <= refill_hot;
+              cold_q <= refill_cold;
+              hot_count_q <= refill_hot_count_next;
+              cold_count_q <= refill_cold_count_next;
+              if (4'(mmio_count) == refill_remaining_count) begin
+                refill_active_q <= 1'b0;
+                refill_top_remaining_q <= '0;
+                refill_bottom_remaining_q <= '0;
+              end else begin
+                refill_top_remaining_q <=
+                    refill_top_remaining_q - refill_top_take;
+                refill_bottom_remaining_q <=
+                    refill_bottom_remaining_q - refill_bottom_take;
+              end
+            end
+          end
+          REG_AGGREGATE: begin
+            initial_aggregate_q.token_sum <=
+                wr_data[0 +: DIST_TOKEN_SUM_W];
+            initial_aggregate_q.odd_count <=
+                wr_data[9 +: DIST_HIST_W];
+            initial_aggregate_q.block_sum <=
+                wr_data[16 +: DIST_BLOCK_SUM_W];
+            for (int bucket = 0; bucket < 4; bucket++)
+              initial_aggregate_q.small_hist[bucket] <=
+                  wr_data[25 + 7*bucket +: DIST_HIST_W];
+          end
+          default: begin
+          end
         endcase
       end
 
-      if (remove_ready_pulse) begin
-        head_q <= commit_head_next;
-        active_count_q <= active_count_q - NR_W'(remove_count);
-        total_conc_q <= total_conc_q - T_W'(removed_conc);
+      if (window_start_write) begin
+        hot_count_q <= initial_hot_count;
+        cold_count_q <= initial_cold_count;
+        auto_run_q <= 1'b1;
+        refill_active_q <= 1'b0;
+        refill_top_remaining_q <= '0;
+        refill_bottom_remaining_q <= '0;
+        rebalance_pending_q <= 1'b0;
       end
 
-      if (init_pulse || round_commit_req) begin
-        staged_head_q <= '{default: '0};
+      if (!refill_active_q && refill_request) begin
+        refill_active_q <= 1'b1;
+        refill_top_remaining_q <= refill_top_count;
+        refill_bottom_remaining_q <= refill_bottom_count;
       end
 
-      if (init_pulse || start_pulse) begin
-        done_seen_q <= 1'b0;
-      end else if (done) begin
-        done_seen_q <= 1'b1;
+      if (remove_ready) begin
+        hot_q <= compact_hot;
+        cold_q <= compact_cold;
+        hot_count_q <= compact_hot_count;
+        cold_count_q <= compact_cold_count;
+        active_count_q <= active_after_remove;
+        rebalance_pending_q <=
+            (hidden_after_remove == NR_W'(0)) &&
+            (compact_hot_count < desired_hot_after_remove) &&
+            (compact_cold_count != 3'd0);
+        if (active_after_remove == NR_W'(0))
+          auto_run_q <= 1'b0;
       end
     end
   end
 
-  always_comb begin
-    rd_data  = '0;
-    addr_hit = 1'b1;
+`ifndef SYNTHESIS
+  longint unsigned trace_cycle_q;
 
-    unique case (word_addr)
-      REG_CTRL: begin
-        rd_data = '0;
-      end
-      REG_STATUS: begin
-        rd_data[0]      = busy;
-        rd_data[1]      = done_seen_q;
-        rd_data[2]      = remove_valid;
-        rd_data[3]      = plan_valid;
-        rd_data[4]      = plan_queue_full;
-        rd_data[9:8]    = remove_count;
-        rd_data[17:16]  = plan_count;
-        rd_data[25:24]  = plan_slot_valid;
-      end
-      REG_CONFIG: begin
-        rd_data[7:0]           = cache_eid_c2_q;
-        rd_data[15:8]          = cache_eid_c3_q;
-        rd_data[16 +: NR_W]    = active_count_q;
-        rd_data[32 +: T_W]     = total_conc_q;
-      end
-      REG_PLAN_FIFO_STATUS: begin
-        rd_data[0]      = !plan_valid;
-        rd_data[1]      = plan_queue_full;
-        rd_data[5:2]    = {2'b0, plan_fifo_count};
-        rd_data[9:8]    = plan_count;
-        rd_data[13:12]  = plan_remove_count;
-        rd_data[17:16]  = plan_slot_valid;
-      end
-      REG_PLAN_FIFO_DATA0: begin
-        rd_data = pack_task(plan_task_desc[0], plan_allow_s4pf[0]);
-      end
-      REG_PLAN_FIFO_DATA1: begin
-        rd_data = pack_task(plan_task_desc[1], plan_allow_s4pf[1]);
-      end
-      REG_ROUND_COMMIT, REG_HEAD_PAIR0, REG_HEAD_PAIR1, REG_HEAD_PUSH_PAIR: begin
-        rd_data = '0;
-      end
-      default: begin
-        addr_hit = 1'b0;
-      end
-    endcase
+  always_ff @(posedge clk_i or negedge rst_ni) begin
+    if (!rst_ni)
+      trace_cycle_q <= 0;
+    else
+      trace_cycle_q <= trace_cycle_q + 1;
   end
 
-  assign reg_rsp_o.rdata = rd_data;
-  assign reg_rsp_o.error = reg_req_i.valid && !addr_hit;
-  assign reg_rsp_o.ready = 1'b1;
+  always_ff @(posedge clk_i) begin
+    if (rst_ni) begin
+      assert (hot_count_q <= 4'(HOT_CAPACITY));
+      assert (cold_count_q <= 3'(COLD_CAPACITY));
+      assert ((hot_count_q + cold_count_q) <= active_count_q);
+      if (refill_request && !refill_active_q) begin
+        assert (refill_top_count <= 3'd4);
+        assert (refill_bottom_count <= 3'd4);
+        assert ((refill_top_count + refill_bottom_count) <= 4'd6);
+        assert (NR_W'(refill_top_count + refill_bottom_count) <= hidden_count);
+        assert ((refill_top_count + refill_bottom_count) != 4'd0);
+      end
+      if (refill_write) begin
+        assert (refill_active_q);
+        assert (mmio_count != 3'd0);
+        assert (4'(mmio_count) <= refill_remaining_count);
+        assert (refill_bottom_take <= refill_bottom_remaining_q);
+        assert (refill_promote_take <= 3'd4);
+        assert ((refill_hot_after_append + 4'(refill_promote_take)) <=
+                4'(HOT_CAPACITY));
+      end
+      if (remove_ready)
+        assert (remove_count inside {2'd1, 2'd2});
+      if (rebalance_pending_q)
+        assert (rebalance_take inside {3'd1, 3'd2});
 
-  sched_schedule_core i_sched_schedule_core (
-    .clk_i              (clk_i),
-    .rst_ni             (rst_ni),
-    .init_i             (init_pulse),
-    .start_i            (start_pulse),
-    .cache_eid_c2_i     (cache_eid_c2_q),
-    .cache_eid_c3_i     (cache_eid_c3_q),
-    .head_i             (head_q),
-    .active_count_i     (active_count_q),
-    .total_conc_i       (total_conc_q),
-    .remove_ready_i     (remove_ready_pulse),
-    .remove_valid_o     (remove_valid),
-    .remove_count_o     (remove_count),
-    .remove_slot_mask_o (remove_slot_mask),
-    .plan_pop_i         (plan_pop_pulse),
-    .plan_valid_o       (plan_valid),
-    .plan_slot_valid_o  (plan_slot_valid),
-    .plan_task_desc_o   (plan_task_desc),
-    .plan_allow_s4pf_o  (plan_allow_s4pf),
-    .plan_count_o       (plan_count),
-    .plan_remove_count_o(plan_remove_count),
-    .plan_queue_full_o  (plan_queue_full),
-    .busy_o             (busy),
-    .done_o             (done),
-    .makespan_o         ()
+      if ($test$plusargs("MOE_SCHED_RTL_TRACE")) begin
+        if (core_init)
+          $display("[MOE_SCHED_RTL_TRACE] time_ns=%0.3f cycle=%0d scope=wrapper event=INIT active=%0d",
+                   $realtime, trace_cycle_q, active_count_q);
+        if (core_start)
+          $display("[MOE_SCHED_RTL_TRACE] time_ns=%0.3f cycle=%0d scope=wrapper event=CORE_START active=%0d fifo=%0d",
+                   $realtime, trace_cycle_q, active_count_q, task_count);
+        if (!refill_active_q && refill_request)
+          $display("[MOE_SCHED_RTL_TRACE] time_ns=%0.3f cycle=%0d scope=wrapper event=REFILL_START top=%0d bottom=%0d hidden=%0d",
+                   $realtime, trace_cycle_q, refill_top_count,
+                   refill_bottom_count, hidden_count);
+        if (refill_write)
+          $display("[MOE_SCHED_RTL_TRACE] time_ns=%0.3f cycle=%0d scope=wrapper event=REFILL_WRITE supplied=%0d remaining_before=%0d",
+                   $realtime, trace_cycle_q, mmio_count,
+                   refill_remaining_count);
+        if (refill_write && refill_active_q &&
+            (4'(mmio_count) == refill_remaining_count))
+          $display("[MOE_SCHED_RTL_TRACE] time_ns=%0.3f cycle=%0d scope=wrapper event=REFILL_DONE",
+                   $realtime, trace_cycle_q);
+      end
+    end
+  end
+`endif
+
+  head_ctx_t bottom_view;
+  always_comb begin
+    bottom_view = '0;
+    if (cold_count_q != 3'd0)
+      bottom_view = cold_q[0];
+    else if (hot_count_q != 4'd0)
+      bottom_view = hot_q[hot_count_q-1'b1];
+  end
+
+  moe_scheduler_core i_scheduler_core (
+    .clk_i                  (clk_i),
+    .rst_ni                 (rst_ni),
+    .init_i                 (core_init),
+    .start_i                (core_start),
+    .initial_cache_eid_c2_i (initial_cache_c2_q),
+    .initial_cache_eid_c3_i (initial_cache_c3_q),
+    .hot_i                  (hot_q[7:0]),
+    .bottom_i               (bottom_view),
+    .initial_counters_i     (initial_counters),
+    .remove_ready_i         (remove_ready),
+    .remove_valid_o         (remove_valid),
+    .remove_count_o         (remove_count),
+    .remove_eid_a_o         (remove_eid_a),
+    .remove_eid_b_o         (remove_eid_b),
+    .task_fifo_pop_i        (task_pop),
+    .task_fifo_valid_o      (task_valid),
+    .task_fifo_read_data_o  (task_data),
+    .task_fifo_full_o       (task_full),
+    .task_fifo_count_o      (task_count),
+    .busy_o                 (core_busy)
   );
 
 endmodule

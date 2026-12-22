@@ -6,112 +6,129 @@
 // ─────────────────────────────────────────────────────────────────────────────
 // 时间域选择：Tick 域（÷11264 cc）
 //
-// 算法中所有时序常数均是 11264 cc 的整数倍：
-//   kTs1[A]=90112, kTs1[B]=45056, kTs1[C]=22528, kTd1[A]=45056,
-//   kTd3[C]=11264, best_s2(r)=((r+1)/2)×22528, ...
-// 除以 11264 后全部成为小整数 {1,2,4,8}。
+// 算法中所有 stage 时序常数均是 11264 cc 的整数倍。除以 11264 后，
+// 当前 RTL 直接在各使用点以小整数 tick 实现 stage duration / DMA duration，
+// 不在 package 中保留通用 shape timing helper。
 //
-// task_end 累积上界（E≤16 expert，M_total≤256 token）：
-//   单任务最大 ≈ 399 ticks（约 4.5 M cc）
-//   单 cluster 串行 16 expert ≤ 16×399 = 6384 ticks
-//   → ceil(log2(6384)) = 13 bits 足够
-//
-// E_MAX=64 时，task_end 和 total_conc 上界都会超过 13 bit。因此 T_W
-// 跟随 E_MAX 自动放大；E_MAX=64 时使用 16 bit，仍远小于 32-bit raw-CC。
+// distilled RTL 的时间上界由 M_total≤256 控制。一个新任务的起点不超过
+// 当前 makespan；单 cluster 最多 64 个任务且 token 总和不超过 256，累计
+// task duration < 896 ticks。bound 再加 3*block_sum≤480 后也小于 1376，
+// 因此 13-bit tick 域对 E_MAX≤64 保留了充分余量。
 // ─────────────────────────────────────────────────────────────────────────────
 
 package sched_pkg;
 
   // ── 基本位宽参数 ─────────────────────────────────────────────────────────
   localparam int unsigned E_MAX     = 64; // 最大 expert 数；小规模实验可改回 16
-  localparam int unsigned T_W       = (E_MAX <= 16) ? 13 :
-                                      (E_MAX <= 32) ? 15 :
-                                      (E_MAX <= 64) ? 16 : 17;
-  localparam int unsigned BW_W      = 2;  // 带宽档位宽度（0/1/2 → 0/64/128 B/cc）
+  localparam int unsigned T_W       = (E_MAX <= 64) ? 13 : 17;
+  localparam int unsigned DMA_BIND_W = 2; // {xDMA, iDMA} 物理资源占用掩码
   localparam int unsigned NTOK_W    = 9;  // token 数宽度（≤511）
-  localparam int unsigned CAND_ID_W = 6;  // 单轮候选 ID（覆盖 ≤64 个候选）
+  localparam int unsigned TOK_START_W = 8; // split offset≤floor(256/2)=128
+  localparam int unsigned TASK_COUNT_W = 8; // M_total<=256 -> ceil(M/2)<=128
+  localparam int unsigned CAND_ID_W = 4;  // 单轮候选 ID（当前最大 id=12）
+  localparam int unsigned SLOT_W    = 6;  // dynamic args slot_id ABI: ctrl[19:14], 0..63
+  localparam int unsigned TOP_VISIBLE     = 5;
+  localparam int unsigned BOTTOM_VISIBLE  = 1;
+  localparam int unsigned TOP_RESERVE     = 4;
+  localparam int unsigned BOTTOM_RESERVE  = 4;
+  localparam int unsigned HOT_CAPACITY    = TOP_VISIBLE + TOP_RESERVE;
+  localparam int unsigned COLD_CAPACITY   = BOTTOM_VISIBLE + BOTTOM_RESERVE;
+  // The compact FF FIFO batches task streaming events.  Depth eight also
+  // absorbs the four-entry final-round release without a mid-flush drain.
+  localparam int unsigned TASKQ_DEPTH = 8;
 
   // ── 唯一容量配置点：只改 E_MAX，EID_W/NR_W/T_W 自动推导 ─────────────────
-  localparam int unsigned EID_W     = $clog2(E_MAX + 2); // 0=NONE,1=GHOST,2..E_MAX+1=experts
   localparam int unsigned EID_RAW_W = $clog2(E_MAX);     // 原始 expert ID 位宽（0..E_MAX-1）
+  localparam int unsigned EID_W     = EID_RAW_W + 1;     // 0=NONE,1=S4PF wildcard,1xxxx=experts
   localparam int unsigned NR_W      = $clog2(E_MAX + 1); // rem 计数域 0..E_MAX
+
+  typedef logic [SLOT_W-1:0] slot_id_t;
+  typedef logic [T_W-1:0]    time_t;
+  typedef logic [DMA_BIND_W-1:0] dma_binding_t;
+  typedef logic [NTOK_W-1:0] ntok_t;
+  typedef logic [TOK_START_W-1:0] tok_start_t;
+  typedef logic [1:0]        shape_t;
+  typedef logic [NTOK_W:0]   best_ticks_t;
+  typedef logic [EID_W-1:0]  pf_eid_t;
 
   // ── EID 特殊编码 ─────────────────────────────────────────────────────────
   // pf_eid 含义：
-  //   PF_EID_NONE  = 0 → 无预取/无驻留
-  //   PF_EID_GHOST = 1 → Ghost 预取（对任意 EID 有效，pf_full=0）
-  //   2 .. E_MAX+1     → Expert ID 0..E_MAX-1
-  localparam logic [EID_W-1:0] PF_EID_NONE  = '0;
-  localparam logic [EID_W-1:0] PF_EID_GHOST = EID_W'(1);
-  localparam logic [EID_W-1:0] PF_EID_BASE  = EID_W'(2);  // eid_hw = eid_sw + PF_EID_BASE
+  //   0_000000 = NONE
+  //   0_000001 = S4PF_WILDCARD（target eid 尚未绑定）
+  //   1_xxxxxx = raw expert id（MSB=1，低 EID_RAW_W bit 为 CVA6 传入的 eid）
+  //
+  // MSB tag 使编码不需要加法器；hit 判断只检查 tag 和低位 eid。
+  localparam pf_eid_t PF_EID_NONE          = '0;
+  localparam pf_eid_t PF_EID_S4PF_WILDCARD = pf_eid_t'(1);
 
-  // ── 带宽档位编码（BW_W = 2 bit）────────────────────────────────────────
-  localparam logic [BW_W-1:0] BW_0   = 2'd0;   // 0   B/cc（DMA 跳过或无活动）
-  localparam logic [BW_W-1:0] BW_64  = 2'd1;   // 64  B/cc（IDMA 或 XDMA 单路）
-  localparam logic [BW_W-1:0] BW_128 = 2'd2;   // 128 B/cc（IDMA+XDMA 合用）
+  // ── DMA 物理资源绑定 ───────────────────────────────────────────────────
+  // 两个 bit 不是抽象带宽档位，而是同一全局资源池中的实际 lane mask：
+  //   01: iDMA，10: xDMA，11: iDMA+xDMA。
+  // 两个时间区间能否并行由 mask 是否相交决定；同名 DMA 即使来自不同
+  // cluster 也不能同时使用。
+  localparam dma_binding_t DMA_NONE = 2'b00;
+  localparam dma_binding_t DMA_IDMA = 2'b01;
+  localparam dma_binding_t DMA_XDMA = 2'b10;
+  localparam dma_binding_t DMA_BOTH = 2'b11;
 
   // ── Shape 编码 ───────────────────────────────────────────────────────────
   localparam logic [1:0] SHAPE_A = 2'd0;  // M_dim=8, 64 B/cc DMA
   localparam logic [1:0] SHAPE_B = 2'd1;  // M_dim=4, 64 B/cc DMA
   localparam logic [1:0] SHAPE_C = 2'd2;  // M_dim=2, 128 B/cc DMA
 
-  // ── Shape 时序常量（tick 域，1 tick = 11264 cc）─────────────────────────
-  //   kTs1[A]=8, kTs1[B]=4, kTs1[C]=2  （S1 GEMM 完成时长）
-  //   kTd1[A]=4, kTd1[B]=4, kTd1[C]=2  （S1 DMA 完成时长）
-  //   kTs3[A]=4, kTs3[B]=2, kTs3[C]=1  （S3 GEMM 完成时长）
-  //   kTd3[A]=2, kTd3[B]=2, kTd3[C]=1  （S3 DMA 完成时长）
-  //   M_dim[A]=8, M_dim[B]=4, M_dim[C]=2
+  // 单路任务采用固定的 cluster-to-lane 绑定。这样两个 cluster 的 64 B/cc
+  // 搬运天然落到不同物理 lane；Shape C 明确占用两条 lane。绑定是
+  // {cluster, shape} 的确定函数，因此 task word 无需重复携带两个 DMA bit。
+  function automatic dma_binding_t single_dma_for_cluster(input logic cluster);
+    single_dma_for_cluster = cluster ? DMA_XDMA : DMA_IDMA;
+  endfunction
 
-  function automatic logic [T_W-1:0] kTs1(input logic [1:0] sh);
-    unique case (sh)
-      SHAPE_A: kTs1 = T_W'(8);
-      SHAPE_B: kTs1 = T_W'(4);
-      default: kTs1 = T_W'(2);
+  function automatic dma_binding_t shape_dma_binding(
+    input shape_t shape,
+    input logic   cluster
+  );
+    unique case (shape)
+      SHAPE_A, SHAPE_B: shape_dma_binding = single_dma_for_cluster(cluster);
+      SHAPE_C:          shape_dma_binding = DMA_BOTH;
+      default:          shape_dma_binding = 'x;
     endcase
   endfunction
 
-  function automatic logic [T_W-1:0] kTd1(input logic [1:0] sh);
-    unique case (sh)
-      SHAPE_A: kTd1 = T_W'(4);
-      SHAPE_B: kTd1 = T_W'(4);
-      default: kTd1 = T_W'(2);
+  // ── Prefetch DMA duration ────────────────────────────────────────────────
+  // S2PF uses the stage-3 transfer duration below: 2 ticks on one lane and
+  // 1 tick on BOTH.  S4PF moves twice that payload: 4 ticks or 2 ticks.
+  localparam time_t S4PF_SINGLE_DMA_TICKS = time_t'(4);
+  localparam time_t S4PF_BOTH_DMA_TICKS   = time_t'(2);
+
+  function automatic time_t s4pf_dma_ticks(input dma_binding_t dma_binding);
+    unique case (dma_binding)
+      DMA_IDMA, DMA_XDMA: s4pf_dma_ticks = S4PF_SINGLE_DMA_TICKS;
+      DMA_BOTH:           s4pf_dma_ticks = S4PF_BOTH_DMA_TICKS;
+      DMA_NONE:           s4pf_dma_ticks = '0;
+      default:            s4pf_dma_ticks = 'x;
     endcase
   endfunction
 
-  function automatic logic [T_W-1:0] kTs3(input logic [1:0] sh);
-    unique case (sh)
-      SHAPE_A: kTs3 = T_W'(4);
-      SHAPE_B: kTs3 = T_W'(2);
-      default: kTs3 = T_W'(1);
+  function automatic time_t s1_dma_ticks(input dma_binding_t dma_binding);
+    unique case (dma_binding)
+      DMA_IDMA, DMA_XDMA: s1_dma_ticks = time_t'(4);
+      DMA_BOTH:           s1_dma_ticks = time_t'(2);
+      DMA_NONE:           s1_dma_ticks = '0;
+      default:            s1_dma_ticks = 'x;
     endcase
   endfunction
 
-  function automatic logic [T_W-1:0] kTd3(input logic [1:0] sh);
-    unique case (sh)
-      SHAPE_A: kTd3 = T_W'(2);
-      SHAPE_B: kTd3 = T_W'(2);
-      default: kTd3 = T_W'(1);
+  function automatic time_t s3_dma_ticks(input dma_binding_t dma_binding);
+    unique case (dma_binding)
+      DMA_IDMA, DMA_XDMA: s3_dma_ticks = time_t'(2);
+      DMA_BOTH:           s3_dma_ticks = time_t'(1);
+      DMA_NONE:           s3_dma_ticks = '0;
+      default:            s3_dma_ticks = 'x;
     endcase
   endfunction
 
-  function automatic logic [NTOK_W-1:0] mdim(input logic [1:0] sh);
-    unique case (sh)
-      SHAPE_A: mdim = 9'd8;
-      SHAPE_B: mdim = 9'd4;
-      default: mdim = 9'd2;
-    endcase
-  endfunction
-
-  function automatic logic [BW_W-1:0] alloc_bw(input logic [1:0] sh);
-    alloc_bw = (sh == SHAPE_C) ? BW_128 : BW_64;
-  endfunction
-
-  // ── Ghost 注入阈值 ───────────────────────────────────────────────────────
-  // ghost_ok 条件：task_end - s4_start ≥ kTd1[A] = 4 ticks
-  localparam logic [T_W-1:0] GHOST_WINDOW_TICKS = T_W'(4);
-
-  // ── best_s4 / best_s2（tick 域，纯加法，无乘法）──────────────────────
-  // C 模型是 best_s4(r)=((r+1)/2)*11264，即 tick 域 (r+1)>>1。
+  // ── ceil-div helpers / best_*（tick 域，纯移位+小修正）───────────────
+  // C 模型是 best_s4(r)=((r+1)/2)*11264，即 tick 域 ceil(r/2)。
   // 注意 r=0 时结果必须是 0，不能写成 floor(r/2)+1。
   //
   // best_s2(r) = best_s4(r) << 1。
@@ -119,236 +136,310 @@ package sched_pkg;
   // 两者均可由 9-bit ntok 计算，结果最多 10 bit（对 ntok≤511）。
   // 在当前 T_W 时间域内不会溢出：best_s4(511) = 256 ticks。
 
-  function automatic logic [T_W-1:0] best_s4_t(input logic [NTOK_W-1:0] r);
-    logic [NTOK_W:0] tmp;
-    tmp = {1'b0, r} + {{NTOK_W{1'b0}}, 1'b1};
-    best_s4_t = T_W'(tmp >> 1);
+  function automatic ntok_t ceil_div2_ntok(input ntok_t x);
+    ntok_t hi;
+    begin
+      hi = {1'b0, x[NTOK_W-1:1]};
+      ceil_div2_ntok = hi + NTOK_W'(x[0]);
+    end
   endfunction
 
-  function automatic logic [T_W-1:0] best_s2_t(input logic [NTOK_W-1:0] r);
-    logic [T_W-1:0] s4;
-    s4 = best_s4_t(r);
-    best_s2_t = {s4[T_W-2:0], 1'b0};  // best_s4_t(r) × 2
+  function automatic ntok_t ceil_div4_ntok(input ntok_t x);
+    ntok_t hi;
+    begin
+      hi = {{2{1'b0}}, x[NTOK_W-1:2]};
+      ceil_div4_ntok = hi + NTOK_W'(|x[1:0]);
+    end
   endfunction
 
-  // ── best_task / best_conc（用于 greedy_h，tick 域）──────────────────
-  // best_task(n) = ((n+1)/2) × 3 ticks = best_s4_t(n) × 3
-  //   = best_s2_t(n) + best_s4_t(n)
-  // best_conc(n) = ((n+3)/4) × 6 ticks = ceil(n/4) × 6
-
-  function automatic logic [T_W-1:0] best_task_t(input logic [NTOK_W-1:0] n);
-    best_task_t = best_s2_t(n) + best_s4_t(n);  // 3 × ((n+1)/2)
+  function automatic best_ticks_t best_s4_ticks(input ntok_t tokens);
+    best_s4_ticks = best_ticks_t'(ceil_div2_ntok(tokens));
   endfunction
 
-  function automatic logic [T_W-1:0] best_conc_t(input logic [NTOK_W-1:0] n);
-    logic [NTOK_W+2:0] tmp;
-    tmp = {3'b0, n} + {{NTOK_W{1'b0}}, 3'd3};
-    // multiply by 6: ×4 + ×2
-    best_conc_t = T_W'((tmp >> 2) << 2) + T_W'((tmp >> 2) << 1);
+  function automatic best_ticks_t best_s2_ticks(input ntok_t tokens);
+    ntok_t half_tokens;
+    best_ticks_t doubled_half_tokens;
+    begin
+      half_tokens = ceil_div2_ntok(tokens);
+      doubled_half_tokens = {half_tokens, 1'b0};
+      best_s2_ticks = doubled_half_tokens;
+    end
   endfunction
 
-  // ── 候选分数键（比较顺序：cost > rem_len > snap_max > snap_min）────────
-  // 总宽度：3*T_W + NR_W；E_MAX=64 时为 55 bit。
+  // ── Per-expert serial/parallel work estimates（tick 域）──────────────
+  // serial_work(n) = ((n+1)/2) × 3 ticks = best_s4_ticks(n) × 3
+  //   = 3 × ceil(n/2)，实现中只计算一次 ceil(n/2)
+  // parallel_work(n) = ((n+3)/4) × 6 ticks = ceil(n/4) × 6
+
+  function automatic best_ticks_t serial_work_ticks(input ntok_t tokens);
+    ntok_t half_tokens;
+    logic [NTOK_W+1:0] triple_half_tokens;
+    begin
+      half_tokens = ceil_div2_ntok(tokens);
+      triple_half_tokens = {1'b0, half_tokens, 1'b0} +
+                           {{2{1'b0}}, half_tokens};
+      serial_work_ticks = best_ticks_t'(triple_half_tokens);
+    end
+  endfunction
+
+  function automatic best_ticks_t parallel_work_ticks(input ntok_t tokens);
+    ntok_t quarter_tokens;
+    logic [NTOK_W+1:0] six_times_quarter_tokens;
+    begin
+      quarter_tokens = ceil_div4_ntok(tokens);
+      six_times_quarter_tokens = {quarter_tokens, 2'b00} +
+                                 {1'b0, quarter_tokens, 1'b0};
+      parallel_work_ticks = best_ticks_t'(six_times_quarter_tokens);
+    end
+  endfunction
+
+  // ── 候选分数键（cost > remaining_count > current_makespan > candidate_id）─
+  // 稳定性由 candidate_id 决定，score path 只保留会参与当前 policy 的字段。
   typedef struct packed {
-    logic [T_W-1:0]  cost;      // continuation_cost 返回值（ticks）
-    logic [NR_W-1:0] rem_len;   // 本轮消化后剩余 expert 数
-    logic [T_W-1:0]  snap_max;  // max(sa.task_end, sb.task_end)
-    logic [T_W-1:0]  snap_min;  // min(sa.task_end, sb.task_end)
-  } score_key_t;                // 55 bits when E_MAX=64
+    logic [T_W-1:0]  cost;              // continuation score（ticks）
+    logic [NR_W-1:0] remaining_count;   // 本轮消化后剩余 expert 数
+    logic [T_W-1:0]  current_makespan;  // max(C2.task_end, C3.task_end)
+  } score_key_t;
 
-  // ── stable top4 selector 输出项 ─────────────────────────────────────────
+  // RTL 内部 active-window 工作项。MMIO 使用 compact head16 ABI，只把调度 datapath
+  // 真正需要的字段落到 FF，避免保存 rem_index/input_order/best_conc。
   //
-  // rem_index 指向 CVA6/L3 sorted rem stream 中的物理项；input_order 保留
-  // C insertion sort 的稳定性：ntok 相等时，较小 input_order 胜出。
+  // 位宽（E_MAX=64）：valid + eid + ntok = 1 + 6 + 9 = 16 bits。
+  // Work estimates are derived from ntok and are not stored in head/reserve FFs.
   typedef struct packed {
     logic                  valid;
-    logic [NR_W-1:0]       rem_index;
     logic [EID_RAW_W-1:0]  eid;
     logic [NTOK_W-1:0]     ntok;
-    logic [NR_W-1:0]       input_order;
-    logic [T_W-1:0]        best_conc;
-  } rem_head_t;
-
-  // RTL 内部 top4 工作项。MMIO 使用 compact head32 ABI，只把调度 datapath
-  // 真正需要的字段落到 FF，避免保存 rem_index/input_order。
-  //
-  // 位宽（E_MAX=64）：valid + eid + ntok + best_conc = 1 + 6 + 9 + 16 = 32 bits。
-  typedef struct packed {
-    logic                  valid;
-    logic [EID_RAW_W-1:0]  eid;
-    logic [NTOK_W-1:0]     ntok;
-    logic [T_W-1:0]        best_conc;
   } head_ctx_t;
 
-  // ── Evaluator 内部精简 snap ─────────────────────────────────────────────
+  // Continuation scoring consumes work only; expert identity must not fan out
+  // into the multi-cycle LPT engine.
+  typedef struct packed {
+    logic  valid;
+    ntok_t ntok;
+  } remaining_work_t;
+
+  // ── Snap view types for staged datapaths ────────────────────────────────
   //
-  // 该结构不是 C ABI 的 snap_t；它只保留 candidate evaluator / bw_ok /
-  // continuation_cost 必需的字段。未被当前候选改写的一侧可以直接传入
-  // base snap，因此 solo/not_both_idle 也能和 busy peer 做带宽检查。
+  // S2PF/BW placement only consumes timeline and BW fields.  Cache-prefetch
+  // identity fields are kept in snap_cache_t and only forwarded to score/cache
+  // hit logic.  There is intentionally no package-wide full snap record.
   typedef struct packed {
     logic                 valid;
-    logic [T_W-1:0]       task_start;
-    logic [T_W-1:0]       task_end;
-    logic [T_W-1:0]       dma1_end;
-    logic [T_W-1:0]       s1_end;
-    logic [T_W-1:0]       s2_end;
-    logic [T_W-1:0]       dma3_end;
-    logic [T_W-1:0]       s3_end;
-    logic [T_W-1:0]       s4_start;
-    logic [BW_W-1:0]      bw_s1;
-    logic [BW_W-1:0]      bw_s3;
+    time_t                task_start;
+    time_t                task_end;
+    time_t                dma1_end;
+    time_t                s2_end;
+    time_t                dma3_end;
+    dma_binding_t         dma_s1;
+    dma_binding_t         dma_s3;
     logic                 s2pf_valid;
-    logic [T_W-1:0]       s2pf_start;
-    logic [T_W-1:0]       s2pf_end;
-    logic [BW_W-1:0]      s2pf_bw;
+    time_t                s2pf_start;
+    time_t                s2pf_end;
+    dma_binding_t         s2pf_dma;
     logic                 s4pf_valid;
-    logic [T_W-1:0]       s4pf_start;
-    logic [NTOK_W-1:0]    ntok;
-    logic [EID_W-1:0]     pf_eid;
-    logic [T_W-1:0]       pf_end;
-    logic                 pf_full;
-  } eval_snap_t;
+    dma_binding_t         s4pf_dma;
+  } snap_timeline_t;
 
-  function automatic logic [EID_W-1:0] encode_eid(input logic [EID_RAW_W-1:0] eid);
-    encode_eid = PF_EID_BASE + EID_W'(eid);
+  typedef struct packed {
+    logic                 valid;
+    time_t                task_start;
+    time_t                dma1_end;
+    time_t                s2_end;
+    time_t                dma3_end;
+    dma_binding_t         dma_s1;
+    dma_binding_t         dma_s3;
+    logic                 s2pf_valid;
+    time_t                s2pf_start;
+    time_t                s2pf_end;
+    dma_binding_t         s2pf_dma;
+    logic                 s4pf_valid;
+    dma_binding_t         s4pf_dma;
+  } snap_bw_view_t;
+
+  // S2PF search output is a patch, not a full timeline.  The caller owns the
+  // original snap_timeline_t and locally applies these few changed fields.
+  typedef struct packed {
+    logic                 valid;
+    logic                 apply_a;
+    logic                 apply_b;
+  } s2pf_patch_t;
+
+  function automatic snap_timeline_t apply_s2pf_patch_timeline(
+    input snap_timeline_t timeline,
+    input logic           apply_prefetch,
+    input ntok_t          ntok,
+    input dma_binding_t   prefetch_dma
+  );
+    snap_timeline_t updated_timeline;
+    begin
+      updated_timeline = timeline;
+      if (apply_prefetch) begin
+        updated_timeline.s2pf_valid = 1'b1;
+        updated_timeline.s2pf_start = timeline.dma1_end;
+        updated_timeline.s2pf_end   = timeline.dma1_end +
+                                      s3_dma_ticks(prefetch_dma);
+        updated_timeline.s2pf_dma   = prefetch_dma;
+        updated_timeline.dma3_end   =
+            (timeline.s2_end > updated_timeline.s2pf_end) ?
+            timeline.s2_end : updated_timeline.s2pf_end;
+        updated_timeline.dma_s3     = DMA_NONE;
+        updated_timeline.task_end   = updated_timeline.dma3_end +
+                                      time_t'(best_s4_ticks(ntok));
+      end
+      apply_s2pf_patch_timeline = updated_timeline;
+    end
+  endfunction
+
+  function automatic snap_bw_view_t to_bw_view(input snap_timeline_t timeline);
+    snap_bw_view_t bandwidth_view;
+    begin
+      bandwidth_view.valid       = timeline.valid;
+      bandwidth_view.task_start  = timeline.task_start;
+      bandwidth_view.dma1_end    = timeline.dma1_end;
+      bandwidth_view.s2_end      = timeline.s2_end;
+      bandwidth_view.dma3_end    = timeline.dma3_end;
+      bandwidth_view.dma_s1      = timeline.dma_s1;
+      bandwidth_view.dma_s3      = timeline.dma_s3;
+      bandwidth_view.s2pf_valid  = timeline.s2pf_valid;
+      bandwidth_view.s2pf_start  = timeline.s2pf_start;
+      bandwidth_view.s2pf_end    = timeline.s2pf_end;
+      bandwidth_view.s2pf_dma    = timeline.s2pf_dma;
+      bandwidth_view.s4pf_valid  = timeline.s4pf_valid;
+      bandwidth_view.s4pf_dma    = timeline.s4pf_dma;
+      to_bw_view = bandwidth_view;
+    end
+  endfunction
+
+  typedef struct packed {
+    pf_eid_t              pf_eid;
+    time_t                pf_end;
+    logic                 pf_full;
+  } snap_cache_t;
+
+  typedef struct packed {
+    logic [1:0] release_count;  // idle time 之后可用的额外 release endpoint 数
+    time_t      first_release;
+    time_t      second_release;
+  } early_start_ctx_t;
+
+  function automatic pf_eid_t encode_eid(input logic [EID_RAW_W-1:0] eid);
+    encode_eid = {1'b1, eid};
   endfunction
 
   function automatic logic swiglu_hit_t(
     input logic [EID_RAW_W-1:0] eid,
-    input logic [EID_W-1:0]  pf_eid,
-    input logic [T_W-1:0]    pf_end,
-    input logic [T_W-1:0]    t
+    input pf_eid_t              pf_eid,
+    input time_t                pf_end,
+    input time_t                task_start
   );
     swiglu_hit_t = (pf_eid != PF_EID_NONE) &&
-                   (pf_end <= t) &&
-                   ((pf_eid == PF_EID_GHOST) || (pf_eid == encode_eid(eid)));
+                   (pf_end <= task_start) &&
+                   ((pf_eid == PF_EID_S4PF_WILDCARD) ||
+                    (pf_eid[EID_W-1] && (pf_eid[EID_RAW_W-1:0] == eid)));
   endfunction
 
-  function automatic logic down_hit_t(
-    input logic [EID_RAW_W-1:0] eid,
-    input logic [EID_W-1:0]  pf_eid,
-    input logic [T_W-1:0]    pf_end,
-    input logic              pf_full,
-    input logic [T_W-1:0]    t
-  );
-    down_hit_t = swiglu_hit_t(eid, pf_eid, pf_end, t) && pf_full;
-  endfunction
-
-  // ── 获胜候选描述符（提交到 plan 和状态更新用）──────────────────────────
+  // ── Normalized winning plan ────────────────────────────────────────────
   //
-  // 设计原则：只存"控制选择"，不存"时序输出"。
+  // eval/replay 后直接输出 normalized physical cluster task。每个输出项是
+  // 单个 task 的 token/control 对，core-local commit 子状态机生成 task_desc_t。
   //
-  // ● 时序字段（est_start/est_end/est_s2_end/est_dma1_end/est_s4_start）
-  //   均可在 commit 时以此结构体中的控制字段重跑 mk_snap 得到，无需存储。
-  //   重跑开销：mk_snap 是纯组合逻辑，1 cycle re-evaluate 即可。
-  //   节约：省去 10 × T_W bits 的寄存器。
-  //
-  // ● has_s2pf_a / has_s2pf_b：try_s2pf_pair() 的选择结果。
-  //   S2PF 是把当前 task 自己的 S3/down DMA 提前到 S2 窗口，不是预取
-  //   另一个 expert；PAIR/SPLIT 两侧可能同时命中，因此必须按侧存储。
-  //   s2pf 的时序（dma_start / dma_end）由 evaluator 输出 snap 或 commit 重跑
-  //   s2pf 选择得到，不需要保存额外 eid。
-  //
-  // 位宽汇总（E_MAX=64, EID_RAW_W=6）：
-  //   基础控制字段：2+1+2×(6+9+9+2+2+1+1) = 63 bits
-  //   s2pf 扩展：2 bits
-  //   合计：65 bits
+  // 位宽（E_MAX=64）：
+  //   winner_token_t  = eid6 + ntok9 + tok_start8 = 23 bits
+  //   task_control_t  = cluster1 + s1/s3 4 + skip2 + has_s2pf1 = 8 bits
+  //   winner_plan_t   = task_valid2 + 2*(24+8) = 66 bits
   typedef struct packed {
-    logic [1:0]       plan_type;      // 2'b00=PAIR, 2'b01=SPLIT, 2'b10=SOLO
-    logic             cluster_a;      // task A 所在 cluster（0=C2, 1=C3）
-    // Task A
-    logic [EID_RAW_W-1:0] eid_a;
-    logic [NTOK_W-1:0]    ntok_a;
-    logic [NTOK_W-1:0] tok_start_a;  // SPLIT 时 task A 的 token 起始偏移
-    logic [1:0]       s1a;
-    logic [1:0]       s3a;
-    logic             skip_s1_a;
-    logic             skip_s3_a;
-    // Task B（SOLO 时无效，字段保留 0）
-    logic [EID_RAW_W-1:0] eid_b;
-    logic [NTOK_W-1:0]    ntok_b;
-    logic [NTOK_W-1:0] tok_start_b;
-    logic [1:0]       s1b;
-    logic [1:0]       s3b;
-    logic             skip_s1_b;
-    logic             skip_s3_b;
-    // S2 预取（try_s2pf_pair 选择结果）
-    logic             has_s2pf_a;
-    logic             has_s2pf_b;
-  } plan_desc_t;                      // 65 bits when E_MAX=64
+    logic [EID_RAW_W-1:0] eid;
+    ntok_t                 ntok;
+    tok_start_t            tok_start;
+  } winner_token_t;
+
+  typedef struct packed {
+    logic                  cluster;     // 0=C2, 1=C3
+    shape_t                shape_s1;
+    shape_t                shape_s3;
+    logic                  skip_s1;
+    logic                  skip_s3;
+    logic                  has_s2pf;
+    logic                  dma_s1_both;
+    logic                  dma_late_both;
+  } task_control_t;
+
+  typedef struct packed {
+    logic [1:0]            task_valid;
+    winner_token_t [1:0]   token;
+    task_control_t [1:0]   ctrl;
+  } winner_plan_t;
 
   // ── Commit 后的单 task descriptor ──────────────────────────────────────
   //
-  // plan_desc_t 用于 evaluator/best/replay 阶段，能表达 PAIR/SPLIT/SOLO
-  // candidate。commit 后输出到 CVA6/L3 的每个 entry 已经规范化成单个
-  // cluster task，因此只需要保存 A 侧字段对应的信息。
+  // winner_plan_t 用于 evaluator/replay 到 commit 阶段。commit 后进入
+  // wrapper FIFO 的每个 entry 已经规范化成单个 cluster task。
   //
   // 位宽（E_MAX=64, EID_RAW_W=6）：
-  //   cluster + eid + ntok + tok_start + s1 + s3 + skip_s1 + skip_s3 + has_s2pf
-  // = 1 + 6 + 9 + 9 + 2 + 2 + 1 + 1 + 1 = 32 bits
+  //   cluster + eid + ntok + tok_start + s1 + s3 + skip flags + DMA flags
+  // = 1 + 6 + 9 + 8 + 2 + 2 + 5 = 33 bits
   typedef struct packed {
     logic                 cluster;     // 0=C2, 1=C3
     logic [EID_RAW_W-1:0] eid;
     logic [NTOK_W-1:0]    ntok;
-    logic [NTOK_W-1:0]    tok_start;
-    logic [1:0]           s1;
-    logic [1:0]           s3;
+    tok_start_t           tok_start;
+    logic [1:0]           shape_s1;
+    logic [1:0]           shape_s3;
     logic                 skip_s1;
     logic                 skip_s3;
     logic                 has_s2pf;
-  } task_desc_t;                       // 32 bits when E_MAX=64
+    logic                 dma_s1_both;
+    logic                 dma_late_both;
+  } task_desc_t;
 
-  // ── candidate_generator → candidate_eval_lane 的规范化候选 ─────────────
+  // ── MMIO task word layout ───────────────────────────────────────────────
   //
-  // side A/B 在 evaluator 内对应物理 C2/C3 snap。SOLO 放到 C3 时，
-  // side_a_valid=0、side_b_valid=1，cluster_a=1，commit_unit 会从 B 侧
-  // 生成单个 plan entry。
-  typedef struct packed {
-    logic                  valid;
-    logic [CAND_ID_W-1:0]  candidate_id;
-    logic [1:0]            plan_type;
-    logic                  cluster_a;
-    logic                  enable_s2pf;
-    logic                  single_latest_s2pf;
-    logic                  force_shape_a;
-    logic                  force_shape_b;
-    logic [1:0]            forced_s1a;
-    logic [1:0]            forced_s3a;
-    logic [1:0]            forced_s1b;
-    logic [1:0]            forced_s3b;
-    logic                  cost_only_tie;
-    logic                  score_makespan_only;
+  // TASK_STREAM 返回 64-bit fast-lowering payload。每条 task 自带其 S4PF
+  // target；consumer 不需要再用后一条 task 反向修改前一个 L3 slot。
+  localparam int unsigned TASK_WORD_EID_LSB         = 0;
+  localparam int unsigned TASK_WORD_TOKEN_START_LSB = TASK_WORD_EID_LSB + EID_RAW_W;
+  localparam int unsigned TASK_WORD_NTOK_LSB        = TASK_WORD_TOKEN_START_LSB + NTOK_W;
+  localparam int unsigned TASK_WORD_HAS_S2PF_LSB    = TASK_WORD_NTOK_LSB + NTOK_W;
+  localparam int unsigned TASK_WORD_CTRL_LSB        = TASK_WORD_HAS_S2PF_LSB + 1;
+  localparam int unsigned TASK_WORD_CTRL_W          = 13;
+  localparam int unsigned TASK_WORD_M_S2_LSB        = TASK_WORD_CTRL_LSB + TASK_WORD_CTRL_W;
+  localparam int unsigned TASK_WORD_M_S4_LSB        = TASK_WORD_M_S2_LSB + NTOK_W;
+  localparam int unsigned TASK_WORD_S4PF_DESC_LSB   = TASK_WORD_M_S4_LSB + NTOK_W;
+  localparam int unsigned TASK_WORD_S1_BOTH_LSB     = TASK_WORD_M_S2_LSB + TASK_COUNT_W;
+  localparam int unsigned TASK_WORD_LATE_BOTH_LSB   = TASK_WORD_M_S4_LSB + TASK_COUNT_W;
 
-    logic                  side_a_valid;
-    logic                  side_b_valid;
-    logic [T_W-1:0]        start_a;
-    logic [T_W-1:0]        start_b;
-    logic [EID_RAW_W-1:0]  eid_a;
-    logic [EID_RAW_W-1:0]  eid_b;
-    logic [NTOK_W-1:0]     ntok_a;
-    logic [NTOK_W-1:0]     ntok_b;
-    logic [NTOK_W-1:0]     tok_start_a;
-    logic [NTOK_W-1:0]     tok_start_b;
+  // High-byte S4PF descriptor: 2-bit operation + 6-bit target eid.  The
+  // operation encodes NONE/NO_COPY/SINGLE/BOTH without increasing task width.
+  // 01 keeps the old valid-copy encoding and 11 keeps old valid-no-copy;
+  // the previously unused 10 code adds BOTH without changing field positions.
+  // target_eid belongs to this task's future S4 prefetch.
+  typedef enum logic [1:0] {
+    S4PF_DESC_OP_NONE    = 2'd0,
+    S4PF_DESC_OP_SINGLE  = 2'd1,
+    S4PF_DESC_OP_BOTH    = 2'd2,
+    S4PF_DESC_OP_NO_COPY = 2'd3
+  } s4pf_desc_op_t;
+  localparam int unsigned S4PF_DESC_OP_LSB         = 0;
+  localparam int unsigned S4PF_DESC_OP_W           = 2;
+  localparam int unsigned S4PF_DESC_TARGET_EID_LSB = 2;
 
-    logic                  sw_a;
-    logic                  dn_a;
-    logic                  sw_b;
-    logic                  dn_b;
-    logic [T_W-1:0]        shape_t0;
-
-    logic [NR_W-1:0]       rem_len_after;
-    logic [EID_RAW_W-1:0]  rem0_eid;
-    logic [NTOK_W-1:0]     rem0_ntok;
-    logic [NTOK_W-1:0]     rem1_ntok;
-    logic [T_W-1:0]        total_conc_after;
-    logic [T_W-1:0]        max_conc_after;
-    logic [3:0]            remove_slot_mask; // bit i=1 表示 commit 后移除当前 top4 slot i
-  } cand_desc_t;
+  // ── Fixed S2PF policy ───────────────────────────────────────────────────
+  //
+  // S2PF 搜索不保留 25-way 通用枚举。候选生成时
+  // 直接指定当前候选所属的硬件模板集合，降低 start mux、BW request fanout
+  // 和无效中间结果。
+  typedef enum logic [1:0] {
+    S2PF_DISABLED           = 2'd0, // 不尝试 S2PF，只检查原始 BW
+    S2PF_PAIR        = 2'd1, // PAIR: A+B@dma1_end, raw
+    S2PF_SPLIT       = 2'd2, // SPLIT: A+B@dma1_end, B-only@dma1_end, raw
+    S2PF_ACTIVE_SIDE = 2'd3  // one active side: active@dma1_end, raw
+  } s2pf_policy_t;
 
   // ── 1-lane 架构存储原则 ────────────────────────────────────────────────
   // E_MAX=64 时，完整 rem_eid/ntok/order 和完整 plan list 放在 L3/CVA6
-  // 软件内存；scheduler 寄存器侧只保留本轮 top4、两个 cluster snap、
-  // compact best_id/best_score、depth=2 输出 buffer 和 FSM。
+  // 软件内存；scheduler 寄存器侧只保留 top5+bottom1 可见窗口、4+4 reserve、
+  // 两个 cluster state、compact best token/score、depth=8 compact task FIFO 和 FSM。
   // 时序字段仍使用 tick 域，不回退到 32-bit raw-CC。
 
 endpackage

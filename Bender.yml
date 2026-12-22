@@ -6,15 +6,17 @@ package:
 sources:
   - files:
       - sched_pkg.sv
-      - sched_bw_ok.sv
-      - sched_mk_snap.sv
-      - sched_pick_shapes.sv
-      - sched_s2pf_pair.sv
-      - sched_score_unit.sv
-      - sched_candidate_eval_lane.sv
-      - sched_candidate_generator.sv
-      - sched_best_reduce.sv
-      - sched_commit_unit.sv
-      - sched_ghost_inject_unit.sv
-      - sched_schedule_core.sv
+      - sched_distilled_pkg.sv
+      - sched_distilled_profile_decode.sv
+      - sched_distilled_timeline.sv
+      - sched_bandwidth_check.sv
+      - sched_distilled_transition_eval.sv
+      - sched_distilled_bound_score.sv
+      - sched_distilled_pair_compare.sv
+      - sched_distilled_regime_classify.sv
+      - sched_distilled_start_iter.sv
+      - sched_distilled_target_s4pf.sv
+      - sched_distilled_round_engine.sv
+      - sched_task_word_pack.sv
+      - moe_scheduler_core.sv
       - moe_scheduler_reg_wrapper.sv
