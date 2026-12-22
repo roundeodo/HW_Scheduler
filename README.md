@@ -1,7 +1,26 @@
-# 双簇 MoE 硬件调度器
+# Dual-Cluster MoE Hardware Scheduler
 
-调度器根据专家的 token 数和 C2、C3 两个计算簇的资源状态，生成 64 位任务字。
+The scheduler assigns expert workloads to compute clusters C2 and C3 based on
+each expert's token count and the resources available on each cluster.
 
-- **输入窗口**　顶层 `moe_scheduler_reg_wrapper` 通过寄存器接口接收专家描述符。热端存放 9 项，冷端存放 5 项。每轮调度可见热端前 5 项和冷端第 1 项，其余条目用于补充窗口。
-- **调度核心**　`moe_scheduler_core` 维护两个簇的时间线和剩余工作量。`sched_distilled_round_engine` 从 28 种配置中按调度模式选取候选项，复用起始时间搜索、带宽检查和评分电路，选出本轮方案并更新簇状态。
-- **任务输出**　每个簇可暂存一个任务，待预取目标确定后送入共享的 8 项 FIFO。`sched_task_word_pack` 将队首任务、槽位编号和预取描述符打包为 64 位任务字，供寄存器接口读取。
+## Input window
+
+`moe_scheduler_reg_wrapper` receives expert descriptors through the register
+interface. It stores nine hot and five cold descriptors. Each round considers
+the first five hot descriptors and the first cold descriptor. The remaining
+entries refill the window as the scheduler assigns work.
+
+## Scheduling core
+
+`moe_scheduler_core` tracks both cluster timelines and the remaining workload.
+The scheduling mode determines which of 28 configurations
+`sched_distilled_round_engine` evaluates. The engine reuses the same circuits
+to search for start times, check bandwidth, and score candidates. The core
+updates both cluster timelines using the selected schedule.
+
+## Task output
+
+Each cluster can hold one pending task until its prefetch target is known.
+Tasks then enter a shared eight-entry FIFO. At the head of the FIFO,
+`sched_task_word_pack` combines the task descriptor, slot ID, and prefetch
+descriptor into a 64-bit word for readout through the register interface.
